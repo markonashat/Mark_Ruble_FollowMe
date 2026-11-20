@@ -1,0 +1,230 @@
+
+Loading library
+
+
+
+#!/usr/bin/env python3
+"""EBN MAGDY — predeclared H1 XAUUSD pulse/retest strategy.
+No intra-hour path, news calendar, or tick quotes are supplied. The simulator
+assumes source OHLC are bid candles, spread in 0.001-price increments, and uses
+stop-first fills for simultaneous stop/target touches. See report for caveats.
+"""
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+DATA_PATH = Path(__file__).resolve().parent / 'golg1h ssss(1).csv'
+PARAMS = {
+  'breakout_bars':23, 'atr_period':14, 'ema_fast':50,'ema_slow':200,
+  'pulse_min_median_range':1.1,'pulse_max_median_range':2.8,
+  'pulse_min_body_fraction':0.55,'breakout_atr_buffer':0.05,
+  'echo_max_atr_range':1.8, 'echo_retest_atr_buffer':0.30,
+  'echo_close_atr_buffer':0.05,
+  'spread_max_atr_fraction':0.10,
+  'stop_atr_multiple':1.25,'stop_echo_atr_buffer':0.15,
+  'max_stop_atr_multiple':2.50,
+  'target_R':2.0,'max_holding_bars':18,
+  'risk_fraction':0.005, 'max_trades_per_day':2,
+}
+
+
+def load_data(path=DATA_PATH):
+    df = pd.read_csv(path,sep='\t')
+    df['datetime']=pd.to_datetime(df['<DATE>']+' '+df['<TIME>'],format='%Y.%m.%d %H:%M:%S')
+    df = df.rename(columns={'<OPEN>':'open','<HIGH>':'high','<LOW>':'low','<CLOSE>':'close','<TICKVOL>':'tickvol','<VOL>':'vol','<SPREAD>':'spread_points'})
+    df['spread'] = df['spread_points']/1000.
+    assert df.datetime.is_monotonic_increasing and not df.datetime.duplicated().any()
+    assert df[['open','high','low','close','spread']].notna().all().all()
+    assert (df.high >= df[['open','close','low']].max(axis=1)).all()
+    assert (df.low <= df[['open','close','high']].min(axis=1)).all()
+    return df
+
+
+def features(df, p=PARAMS):
+    d=df.copy()
+    prev=d.close.shift(1)
+    tr=pd.concat([d.high-d.low,(d.high-prev).abs(),(d.low-prev).abs()],axis=1).max(axis=1)
+    d['atr']=tr.ewm(alpha=1/p['atr_period'],adjust=False,min_periods=p['atr_period']).mean()
+    d['ema_fast']=d.close.ewm(span=p['ema_fast'],adjust=False,min_periods=p['ema_fast']).mean()
+    d['ema_slow']=d.close.ewm(span=p['ema_slow'],adjust=False,min_periods=p['ema_slow']).mean()
+    d['channel_high']=d.high.shift(1).rolling(p['breakout_bars'],min_periods=p['breakout_bars']).max()
+    d['channel_low']=d.low.shift(1).rolling(p['breakout_bars'],min_periods=p['breakout_bars']).min()
+    d['med_range']= (d.high-d.low).shift(1).rolling(p['breakout_bars']).median()
+    d['range'] = d.high-d.low
+    d['body_frac']=(d.close-d.open).abs()/d['range'].replace(0,np.nan)
+    d['hours_since_prev']=(d.datetime-d.datetime.shift(1)).dt.total_seconds()/3600.
+    return d
+
+
+def signals(d,p=PARAMS):
+    a=d.atr
+    pulse_ok=((d['range'] >= p['pulse_min_median_range'] * d.med_range) &
+             (d['range'] <= p['pulse_max_median_range'] * d.med_range) &
+             (d.body_frac >= p['pulse_min_body_fraction']))
+    pulse_buy=(pulse_ok & (d.close >= d.channel_high+p['breakout_atr_buffer']*a) &
+               (d.close>d.open) & (d.close>d.ema_fast) & (d.ema_fast>d.ema_slow))
+    pulse_sell=(pulse_ok & (d.close <= d.channel_low-p['breakout_atr_buffer']*a) &
+                (d.close<d.open) & (d.close<d.ema_fast) & (d.ema_fast<d.ema_slow))
+    level_hi=d.channel_high.shift(1)
+    level_lo=d.channel_low.shift(1)
+    # Echo (current bar) must retest the pulse breakout and hold past that level on close.
+    common_echo=(d['range'] <= p['echo_max_atr_range']*a) & (d.hours_since_prev==1)
+    long=(pulse_buy.shift(1).eq(True)&common_echo&
+           (d.low<=level_hi+p['echo_retest_atr_buffer']*a)&
+           (d.close>level_hi+p['echo_close_atr_buffer']*a)&
+           (d.close>=d.open))
+    short=(pulse_sell.shift(1).eq(True)&common_echo&
+           (d.high>=level_lo-p['echo_retest_atr_buffer']*a)&
+           (d.close<level_lo-p['echo_close_atr_buffer']*a)&
+           (d.close<=d.open))
+    dir=np.where(long,1,np.where(short,-1,0))
+    # Entry: next bar's open, so a signal at i is only tradable if i+1 exists.
+    return dir
+
+
+def backtest(d,p=PARAMS,start=None,end=None,spread_scale=1.0,slippage_each_side=0.0):
+    """On entry bar, fill at market open; from then on check each bar's stop/target.
+    No position overlap, max two opened trades per day; position time stop after 18 bars.
+    Dates start/end restrict *entries* only. positions always closed on full future data.
+    """
+    sig=signals(d,p)
+    op=d.open.to_numpy();hi=d.high.to_numpy();lo=d.low.to_numpy();cl=d.close.to_numpy()
+    atr=d.atr.to_numpy();spr=d.spread.to_numpy()*spread_scale;times=d.datetime.to_numpy()
+    limit_start=np.datetime64(start) if start is not None else None
+    limit_end=np.datetime64(end) if end is not None else None
+    equity=1.0;top=1.0;worst_dd=0.0
+    position=None;trades=[];last_date=None;day_count=0
+    stats={'raw_long_echo':int((sig==1).sum()),'raw_short_echo':int((sig==-1).sum()),'bar_count':len(d),'unclosed':0}
+    for i in range(201,len(d)):
+        dt=pd.Timestamp(times[i]);trade_day=dt.date()
+        if trade_day!=last_date:
+            last_date=trade_day;day_count=0
+        # Existing position is evaluated first on the full OHLC for the current candle.
+        # Therefore a trade exited this bar may NOT enter another at this same open.
+        was_open=position is not None
+        if was_open:
+            pos=position;side=pos['side'];sp=spr[i-1] # last known bar spread; no future spread leakage
+            exit_price=None;reason=None
+            high_exec=hi[i] if side==1 else hi[i]+sp
+            low_exec=lo[i] if side==1 else lo[i]+sp
+            open_exec=op[i] if side==1 else op[i]+sp
+            close_exec=cl[i] if side==1 else cl[i]+sp
+            if side==1:
+                if open_exec<=pos['stop']:
+                    exit_price=open_exec;reason='gap_stop'
+                elif open_exec>=pos['target']:
+                    exit_price=pos['target'];reason='gap_target'
+                elif low_exec<=pos['stop']:
+                    exit_price=pos['stop'];reason='stop' # both touched => stop first
+                    if high_exec>=pos['target']:reason='both_stop_first'
+                elif high_exec>=pos['target']:
+                    exit_price=pos['target'];reason='target'
+            else:
+                if open_exec>=pos['stop']:
+                    exit_price=open_exec;reason='gap_stop'
+                elif open_exec<=pos['target']:
+                    exit_price=pos['target'];reason='gap_target'
+                elif high_exec>=pos['stop']:
+                    exit_price=pos['stop'];reason='stop'
+                    if low_exec<=pos['target']:reason='both_stop_first'
+                elif low_exec<=pos['target']:
+                    exit_price=pos['target'];reason='target'
+            if exit_price is None and i-pos['entry_index']+1>=p['max_holding_bars']:
+                exit_price=close_exec;reason='time'
+            if exit_price is not None:
+                achieved_R=side*(exit_price-pos['entry'])/pos['stop_distance']-slippage_each_side/pos['stop_distance']
+                equity_before=equity
+                equity *= max(0.0,1+p['risk_fraction']*achieved_R)
+                top=max(top,equity);worst_dd=max(worst_dd,1-equity/top)
+                trades.append({**pos,
+                               'exit_time':dt,'exit_price':exit_price,'reason':reason,
+                               'R':achieved_R,'holding_bars':i-pos['entry_index']+1,
+                               'equity_before':equity_before,'equity_after':equity})
+                position=None
+        if was_open:continue
+        if i==0 or sig[i-1]==0 or not np.isfinite(atr[i-1]):continue
+        if limit_start is not None and times[i]<limit_start:continue
+        if limit_end is not None and times[i]>=limit_end:continue
+        if d.hours_since_prev.iat[i]!=1:continue
+        # Time filter uses raw source timezone. No explicit news calendar in CSV.
+        wd=dt.weekday();hr=dt.hour
+        if not((wd in (0,1,2,3) and 7<=hr<=18) or (wd==4 and 7<=hr<=14)):continue
+        if day_count>=p['max_trades_per_day']:continue
+        if spr[i-1]>p['spread_max_atr_fraction']*atr[i-1]:continue
+        side=int(sig[i-1]);entry=op[i]+(spr[i-1] if side==1 else 0.0)+side*slippage_each_side
+        # min stop is 1.25 ATR; structural stop a bit beyond echo wick, with cap.
+        echo_ext=lo[i-1] if side==1 else hi[i-1]
+        structural=side*(entry-echo_ext)+p['stop_echo_atr_buffer']*atr[i-1]
+        dist=max(p['stop_atr_multiple']*atr[i-1],structural)
+        if dist>p['max_stop_atr_multiple']*atr[i-1]:continue
+        stop=entry-side*dist;target=entry+side*p['target_R']*dist
+        position={'entry_index':i,'entry_time':dt,'signal_time':pd.Timestamp(times[i-1]),
+                  'side':side,'entry':entry,'stop_distance':dist,
+                  'stop':stop,'target':target,'entry_atr':atr[i-1],
+                  'entry_spread':spr[i-1]}
+        day_count+=1
+        # Monitor entry candle starting immediately after its open; if levels are
+        # reached on this candle we must exit there. End-of-iteration flush.
+        sp=spr[i-1] # prior-bar spread proxy
+        high_exec=hi[i] if side==1 else hi[i]+sp
+        low_exec=lo[i] if side==1 else lo[i]+sp
+        if (side==1 and low_exec<=stop) or (side==-1 and high_exec>=stop):
+            # If open is already past stop, gap applies; but stop fixed from open
+            exit_price=stop;reason='both_stop_first' if ((side==1 and high_exec>=target) or (side==-1 and low_exec<=target)) else 'stop'
+        elif (side==1 and high_exec>=target) or (side==-1 and low_exec<=target):
+            exit_price=target;reason='target'
+        else:
+            continue
+        achieved_R=side*(exit_price-entry)/dist-slippage_each_side/dist
+        equity_before=equity
+        equity*=max(0,1+p['risk_fraction']*achieved_R)
+        top=max(top,equity);worst_dd=max(worst_dd,1-equity/top)
+        trades.append({**position,
+                       'exit_time':dt,'exit_price':exit_price,'reason':reason,
+                       'R':achieved_R,'holding_bars':1,
+                       'equity_before':equity_before,'equity_after':equity})
+        position=None
+    if position is not None:
+        stats['unclosed']=1
+    return pd.DataFrame(trades),stats,worst_dd
+
+
+def summarize(t,drawdown=None):
+    if len(t)==0: return {'count':0}
+    r=t.R.to_numpy();gain=r[r>0].sum();loss=-r[r<0].sum()
+    eq=(1+PARAMS['risk_fraction']*t.R).cumprod()
+    running=np.maximum.accumulate(np.r_[1.,eq.to_numpy()]);dd=1-eq.to_numpy()/running[1:]
+    # trading bar path within trade not marked-to-market
+    return dict(count=len(t),wins=int((r>0).sum()),losses=int((r<0).sum()),flat=int((r==0).sum()),
+      win_rate=float((r>0).mean()),mean_R=float(r.mean()),median_R=float(np.median(r)),
+      gross_win_R=float(gain),gross_loss_R=float(loss),profit_factor=float(((t.equity_after-t.equity_before).clip(lower=0)).sum() / -((t.equity_after-t.equity_before).clip(upper=0)).sum()) if (t.equity_after-t.equity_before).lt(0).any() else None,
+      total_R=float(r.sum()),max_closed_dd=float(max(np.r_[0,dd])),
+      compounded_return=float(eq.iloc[-1]-1),max_gap_loss_R=float(r.min()),
+      target_count=int((t.reason.isin(['target','gap_target'])).sum()),
+      stop_count=int((t.reason.isin(['stop','gap_stop','both_stop_first'])).sum()),
+      time_count=int((t.reason=='time').sum()),
+      ambiguous=int((t.reason=='both_stop_first').sum()),
+      avg_duration_bars=float(t.holding_bars.mean()))
+
+if __name__ == '__main__':
+    import argparse
+    import json
+    parser=argparse.ArgumentParser(description='Run EBN MAGDY XAUUSD H1 backtest with original data')
+    parser.add_argument('--csv',type=Path,default=DATA_PATH)
+    parser.add_argument('--trades-out',type=Path,default=Path(__file__).resolve().parent/'ebn_magdy_trades.csv')
+    args=parser.parse_args()
+    d=features(load_data(args.csv))
+    for label,start,end in [('in_sample_2022_2024',None,'2025-01-01'),
+                             ('holdout_2025_2026','2025-01-01',None),
+                             ('full',None,None)]:
+        t,_,_=backtest(d,start=start,end=end)
+        print(label,json.dumps(summarize(t),indent=2,ensure_ascii=False))
+        if label=='full':t.to_csv(args.trades_out,index=False,float_format='%.8f')
+    for label,scale,slip in [('double_spread',2,0),
+                              ('extra_0.5_usd_each_side',1,0.5),
+                              ('double_spread_plus_0.5_usd_each_side',2,0.5)]:
+        t,_,_=backtest(d,spread_scale=scale,slippage_each_side=slip)
+        print(label,json.dumps(summarize(t),indent=2,ensure_ascii=False))
+
+
+
